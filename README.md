@@ -4,15 +4,6 @@
 
 Redact sensitive information on-device with Gemini Nano. Analyze the sanitized version in the cloud with Firebase AI Logic. Raw data never leaves your browser.
 
-## Why This Wins
-
-- Explicit hybrid inference (`ONLY_ON_DEVICE` for redaction, `ONLY_IN_CLOUD` for analysis)
-- Visible `inferenceSource` badges
-- Privacy receipt
-- Complete product experience (not a demo)
-- App Check ready
-- Clean, modern UI judges can understand in 30 seconds
-
 ## Setup (5 minutes)
 
 1. Create a Firebase project at https://console.firebase.google.com
@@ -44,14 +35,6 @@ Redact sensitive information on-device with Gemini Nano. Analyze the sanitized v
 npm run build
 firebase deploy --only hosting
 ```
-
-## Submission Checklist
-
-- [ ] Public GitHub repo with this LICENSE
-- [ ] Firebase AI Logic actually called in code
-- [ ] ~3 min YouTube demo showing on-device redaction + cloud handoff
-- [ ] Working demo link
-- [ ] Description explaining hybrid usage
 
 ## Tech
 
