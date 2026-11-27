@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { onDeviceModel, cloudModel, hybridModel } from './firebase';
 
 export default function App() {
@@ -9,64 +9,103 @@ export default function App() {
   const [analysis, setAnalysis] = useState('');
   const [inferenceSource, setInferenceSource] = useState('');
   const [loading, setLoading] = useState(false);
-  const [step, setStep] = useState(1); // 1=input, 2=redacted, 3=analysis
+  const [step, setStep] = useState(1);
   const [receipt, setReceipt] = useState('');
+  const [latency, setLatency] = useState(null);
+  const [nanoStatus, setNanoStatus] = useState('checking...');
+  const [history, setHistory] = useState([]);
   const fileRef = useRef();
+
+  useEffect(() => {
+    async function checkNano() {
+      try {
+        if (typeof window !== 'undefined' && window.LanguageModel) {
+          const availability = await window.LanguageModel.availability();
+          setNanoStatus(availability === 'available' ? 'available' : availability || 'unavailable');
+        } else {
+          setNanoStatus('not supported (use Chrome 139+)');
+        }
+      } catch (e) {
+        setNanoStatus('unavailable');
+      }
+    }
+    checkNano();
+
+    const saved = localStorage.getItem('privateshield-history');
+    if (saved) setHistory(JSON.parse(saved));
+  }, []);
+
+  const saveToHistory = (entry) => {
+    const newHist = [entry, ...history].slice(0, 10);
+    setHistory(newHist);
+    localStorage.setItem('privateshield-history', JSON.stringify(newHist));
+  };
 
   const generateReceipt = (entities) => {
     const data = JSON.stringify({ entities, timestamp: Date.now(), count: entities.length });
-    // Simple hash simulation for demo (in real app use crypto.subtle)
-    return btoa(data).slice(0, 32);
+    return btoa(data).slice(0, 28);
   };
 
   const handleRedact = async () => {
     if (!inputText.trim()) return;
     setLoading(true);
     setStep(2);
+    const start = performance.now();
 
     try {
-      const prompt = `You are a privacy redaction engine. Identify and list all sensitive entities in the following text (emails, phone numbers, API keys, credit cards, SSNs, names of people if clearly personal, addresses, financial amounts with context, medical terms).
+      const prompt = `You are a precise privacy redaction engine. Extract all sensitive entities from the text.
 
-Return ONLY a valid JSON array of objects like:
-[{"type": "email", "value": "exact text found", "replacement": "[EMAIL_1]"}]
+Return ONLY valid JSON array:
+[{"type":"email|phone|apikey|ssn|name|address|financial|medical|other","value":"exact text","replacement":"[TYPE_N]"}]
 
 Text:
 ${inputText}`;
 
       const result = await onDeviceModel.generateContent(prompt);
       const text = result.response.text();
-      setInferenceSource(result.response.inferenceSource || 'on-device');
+      const source = result.response.inferenceSource || 'on-device';
+      setInferenceSource(source);
 
       let entities = [];
       try {
         const match = text.match(/\[[\s\S]*\]/);
         entities = match ? JSON.parse(match[0]) : [];
       } catch (e) {
-        entities = [{ type: "fallback", value: "parse error", replacement: "[REDACTED]" }];
+        entities = [];
       }
 
       setRedactedEntities(entities);
 
       let sanitized = inputText;
       entities.forEach((ent, i) => {
-        if (ent.value && ent.replacement) {
-          sanitized = sanitized.replaceAll(ent.value, ent.replacement || `[REDACTED_${i+1}]`);
+        if (ent.value) {
+          const repl = ent.replacement || `[REDACTED_${i+1}]`;
+          sanitized = sanitized.split(ent.value).join(repl);
         }
       });
       setSanitizedText(sanitized);
-      setReceipt(generateReceipt(entities));
+      const rec = generateReceipt(entities);
+      setReceipt(rec);
 
-      // Quick on-device gist
       const gistResult = await hybridModel.generateContent(
-        `Give a 2-3 sentence plain-English summary of this sanitized text. Do not invent details:\n\n${sanitized}`
+        `Summarize in 2-3 plain English sentences. Do not invent facts:\n\n${sanitized}`
       );
       setGist(gistResult.response.text());
+
+      const elapsed = Math.round(performance.now() - start);
+      setLatency(elapsed);
+
+      saveToHistory({
+        id: Date.now(),
+        preview: inputText.slice(0, 80) + (inputText.length > 80 ? '...' : ''),
+        entities: entities.length,
+        source,
+        time: new Date().toLocaleString()
+      });
     } catch (err) {
       console.error(err);
-      alert('On-device redaction failed. Make sure Chrome has Gemini Nano enabled (chrome://flags/#prompt-api-for-gemini-nano-multimodal-input) and you are on a supported device. Falling back...');
-      // Fallback path
-      setSanitizedText(inputText);
-      setInferenceSource('cloud-fallback');
+      setInferenceSource('error');
+      alert('On-device failed. Enable Gemini Nano in chrome://flags and retry, or use a supported Chrome desktop.');
     } finally {
       setLoading(false);
     }
@@ -76,14 +115,13 @@ ${inputText}`;
     if (!sanitizedText) return;
     setLoading(true);
     setStep(3);
+    const start = performance.now();
 
     try {
-      const prompt = `Analyze the following SANITIZED document. Provide:
-1. Key points
-2. Potential risks or action items
-3. A concise recommendation
-
-Only use the provided text. Do not assume original sensitive values.
+      const prompt = `Analyze this SANITIZED document only. Provide:
+1. Key points (bullet list)
+2. Risks or action items
+3. Short recommendation
 
 Document:
 ${sanitizedText}`;
@@ -91,92 +129,99 @@ ${sanitizedText}`;
       const result = await cloudModel.generateContent(prompt);
       setAnalysis(result.response.text());
       setInferenceSource(result.response.inferenceSource || 'cloud');
+      setLatency(Math.round(performance.now() - start));
     } catch (err) {
-      setAnalysis('Cloud analysis failed. Check your Firebase AI Logic setup and App Check.');
+      setAnalysis('Cloud analysis failed. Check Firebase AI Logic + App Check.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleFile = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => setInputText(ev.target.result);
-    reader.readAsText(file);
+  const loadSample = (type) => {
+    const samples = {
+      email: `Hi Sarah,\n\nPlease process the payment of $4,250 to account 1234-5678-9012 for the project. My SSN is 123-45-6789 and you can reach me at sarah.chen@company.com or +1-555-0123.\n\nThanks,\nJohn`,
+      contract: `This Agreement is between Alice Johnson (alice@startup.io) and Beta Corp. Payment of $15,000 is due by December 15. Contact: 555-0199. Address: 123 Main St, San Francisco, CA.`,
+      medical: `Patient John Doe (DOB 1985-03-15) reports chest pain. Medications: Lisinopril 10mg. Contact: jane.doe@email.com. Insurance ID: INS-998877.`
+    };
+    setInputText(samples[type] || samples.email);
   };
 
   return (
-    <div style={{ maxWidth: 900, margin: '0 auto', padding: '40px 20px' }}>
-      <header style={{ textAlign: 'center', marginBottom: 40 }}>
-        <div style={{ fontSize: 48, marginBottom: 8 }}>🛡️</div>
-        <h1 style={{ fontSize: 36, fontWeight: 700, background: 'linear-gradient(90deg, #60a5fa, #a78bfa)', WebkitBackgroundClip: 'text', color: 'transparent' }}>
+    <div style={{ maxWidth: 980, margin: '0 auto', padding: '32px 20px' }}>
+      <header style={{ textAlign: 'center', marginBottom: 32 }}>
+        <div style={{ fontSize: 44, marginBottom: 6 }}>🛡️</div>
+        <h1 style={{ fontSize: 34, fontWeight: 700, background: 'linear-gradient(90deg, #60a5fa, #a78bfa)', WebkitBackgroundClip: 'text', color: 'transparent' }}>
           PrivateShield
         </h1>
-        <p style={{ color: '#9ca3af', marginTop: 8 }}>
-          Redact locally. Analyze globally. Your sensitive data never leaves the device.
+        <p style={{ color: '#9ca3af', marginTop: 6, fontSize: 15 }}>
+          Redact on-device with Gemini Nano. Analyze only the sanitized version in the cloud.
         </p>
-        <div style={{ display: 'flex', gap: 8, justifyContent: 'center', marginTop: 16 }}>
-          <span style={{ background: '#1e293b', padding: '4px 12px', borderRadius: 20, fontSize: 12 }}>Gemini Nano</span>
-          <span style={{ background: '#1e293b', padding: '4px 12px', borderRadius: 20, fontSize: 12 }}>Firebase AI Logic</span>
-          <span style={{ background: '#1e293b', padding: '4px 12px', borderRadius: 20, fontSize: 12 }}>App Check</span>
+        <div style={{ marginTop: 12, fontSize: 13, color: nanoStatus === 'available' ? '#34d399' : '#fbbf24' }}>
+          Gemini Nano: {nanoStatus}
         </div>
       </header>
 
-      {/* Step Indicator */}
-      <div style={{ display: 'flex', justifyContent: 'center', gap: 24, marginBottom: 32 }}>
-        {['Input', 'Redact On-Device', 'Cloud Analysis'].map((label, i) => (
-          <div key={label} style={{ textAlign: 'center', opacity: step > i ? 1 : 0.4 }}>
-            <div style={{ width: 32, height: 32, borderRadius: '50%', background: step > i ? '#3b82f6' : '#374151', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 6px', fontWeight: 600 }}>
+      <div style={{ display: 'flex', justifyContent: 'center', gap: 20, marginBottom: 28 }}>
+        {['1. Input', '2. Redact On-Device', '3. Cloud Analysis'].map((label, i) => (
+          <div key={label} style={{ opacity: step > i ? 1 : 0.45, textAlign: 'center' }}>
+            <div style={{ width: 28, height: 28, borderRadius: '50%', background: step > i ? '#3b82f6' : '#374151', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
               {i + 1}
             </div>
-            <div style={{ fontSize: 13 }}>{label}</div>
+            <div style={{ fontSize: 12 }}>{label}</div>
           </div>
         ))}
       </div>
 
       {step === 1 && (
-        <div style={{ background: '#1a1d27', borderRadius: 16, padding: 24, border: '1px solid #2d3348' }}>
+        <div style={{ background: '#1a1d27', borderRadius: 16, padding: 22, border: '1px solid #2d3348' }}>
+          <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+            <button onClick={() => loadSample('email')} style={smallBtn}>Sample Email</button>
+            <button onClick={() => loadSample('contract')} style={smallBtn}>Sample Contract</button>
+            <button onClick={() => loadSample('medical')} style={smallBtn}>Sample Medical</button>
+          </div>
           <textarea
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
-            placeholder="Paste a sensitive email, contract, medical note, or any document here..."
-            style={{ width: '100%', minHeight: 220, background: '#0f1117', color: '#e5e7eb', border: '1px solid #374151', borderRadius: 12, padding: 16, fontSize: 15, resize: 'vertical' }}
+            placeholder="Paste sensitive text here (email, contract, notes, etc.)..."
+            style={{ width: '100%', minHeight: 200, background: '#0f1117', color: '#e5e7eb', border: '1px solid #374151', borderRadius: 12, padding: 14, fontSize: 15, resize: 'vertical' }}
           />
-          <div style={{ display: 'flex', gap: 12, marginTop: 16, alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: 12, marginTop: 14, alignItems: 'center' }}>
             <button onClick={handleRedact} disabled={loading || !inputText.trim()} style={btnPrimary}>
-              {loading ? 'Redacting on device...' : 'Redact Locally with Gemini Nano'}
+              {loading ? 'Redacting on device...' : 'Redact Locally'}
             </button>
-            <label style={{ ...btnSecondary, cursor: 'pointer' }}>
+            <label style={{ ...smallBtn, cursor: 'pointer' }}>
               Upload .txt
-              <input type="file" accept=".txt,.md" onChange={handleFile} style={{ display: 'none' }} ref={fileRef} />
+              <input type="file" accept=".txt,.md" onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = (ev) => setInputText(ev.target.result);
+                reader.readAsText(file);
+              }} style={{ display: 'none' }} />
             </label>
           </div>
-          <p style={{ fontSize: 12, color: '#6b7280', marginTop: 12 }}>
-            Requires Chrome 139+ with Gemini Nano enabled. Raw text never leaves your browser during redaction.
-          </p>
         </div>
       )}
 
       {step >= 2 && (
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20 }}>
-          <div style={{ background: '#1a1d27', borderRadius: 16, padding: 20, border: '1px solid #2d3348' }}>
-            <h3 style={{ marginBottom: 12 }}>Sanitized Version</h3>
-            <pre style={{ whiteSpace: 'pre-wrap', fontSize: 14, lineHeight: 1.6, maxHeight: 300, overflow: 'auto', background: '#0f1117', padding: 12, borderRadius: 8 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginBottom: 20 }}>
+          <div style={{ background: '#1a1d27', borderRadius: 14, padding: 18, border: '1px solid #2d3348' }}>
+            <h3 style={{ marginBottom: 10, fontSize: 16 }}>Sanitized</h3>
+            <pre style={{ whiteSpace: 'pre-wrap', fontSize: 14, lineHeight: 1.55, maxHeight: 280, overflow: 'auto', background: '#0f1117', padding: 12, borderRadius: 8 }}>
               {sanitizedText}
             </pre>
-            <div style={{ marginTop: 12, fontSize: 13, color: '#9ca3af' }}>
-              Redacted {redactedEntities.length} entities
+            <div style={{ marginTop: 10, fontSize: 13, color: '#9ca3af' }}>
+              {redactedEntities.length} entities redacted
             </div>
           </div>
-
-          <div style={{ background: '#1a1d27', borderRadius: 16, padding: 20, border: '1px solid #2d3348' }}>
-            <h3 style={{ marginBottom: 12 }}>On-Device Gist</h3>
-            <p style={{ fontSize: 15, lineHeight: 1.6 }}>{gist || 'Generating...'}</p>
-            <div style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ background: inferenceSource.includes('device') ? '#065f46' : '#1e40af', padding: '4px 10px', borderRadius: 12, fontSize: 12 }}>
+          <div style={{ background: '#1a1d27', borderRadius: 14, padding: 18, border: '1px solid #2d3348' }}>
+            <h3 style={{ marginBottom: 10, fontSize: 16 }}>On-Device Gist</h3>
+            <p style={{ fontSize: 15, lineHeight: 1.6 }}>{gist || '...'}</p>
+            <div style={{ marginTop: 14, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <span style={{ background: (inferenceSource || '').includes('device') ? '#065f46' : '#1e40af', padding: '4px 10px', borderRadius: 12, fontSize: 12 }}>
                 {inferenceSource || 'on-device'}
               </span>
+              {latency && <span style={{ fontSize: 12, color: '#9ca3af' }}>{latency}ms</span>}
               {receipt && <span style={{ fontSize: 12, color: '#6b7280' }}>Receipt: {receipt}</span>}
             </div>
           </div>
@@ -184,27 +229,40 @@ ${sanitizedText}`;
       )}
 
       {step === 2 && sanitizedText && (
-        <div style={{ textAlign: 'center', marginTop: 28 }}>
+        <div style={{ textAlign: 'center', margin: '20px 0' }}>
           <button onClick={handleDeepAnalysis} disabled={loading} style={btnPrimary}>
-            {loading ? 'Analyzing in cloud...' : 'Deep Analysis in Cloud (Sanitized Only)'}
+            {loading ? 'Analyzing in cloud...' : 'Deep Analysis (Cloud, Sanitized Only)'}
           </button>
         </div>
       )}
 
       {step === 3 && analysis && (
-        <div style={{ background: '#1a1d27', borderRadius: 16, padding: 24, border: '1px solid #2d3348', marginTop: 24 }}>
-          <h3 style={{ marginBottom: 16 }}>Cloud Analysis</h3>
-          <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7 }}>{analysis}</div>
-          <div style={{ marginTop: 16 }}>
-            <span style={{ background: '#1e40af', padding: '4px 10px', borderRadius: 12, fontSize: 12 }}>
-              Source: {inferenceSource || 'cloud'}
+        <div style={{ background: '#1a1d27', borderRadius: 14, padding: 20, border: '1px solid #2d3348', marginTop: 16 }}>
+          <h3 style={{ marginBottom: 12 }}>Cloud Analysis</h3>
+          <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.65 }}>{analysis}</div>
+          <div style={{ marginTop: 12, fontSize: 12 }}>
+            <span style={{ background: '#1e40af', padding: '4px 10px', borderRadius: 12 }}>
+              Source: {inferenceSource || 'cloud'} {latency ? `· ${latency}ms` : ''}
             </span>
           </div>
         </div>
       )}
 
-      <footer style={{ textAlign: 'center', marginTop: 60, color: '#6b7280', fontSize: 13 }}>
-        Built for #BuildHybridAI 2026 · Firebase AI Logic Hybrid Inference · Open Source
+      {history.length > 0 && (
+        <div style={{ marginTop: 32 }}>
+          <h3 style={{ fontSize: 15, marginBottom: 10, color: '#9ca3af' }}>Recent (local only)</h3>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {history.slice(0, 5).map(h => (
+              <div key={h.id} style={{ background: '#1a1d27', padding: '10px 14px', borderRadius: 10, fontSize: 13, border: '1px solid #2d3348' }}>
+                {h.preview} · {h.entities} redacted · {h.source}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <footer style={{ textAlign: 'center', marginTop: 48, color: '#6b7280', fontSize: 12 }}>
+        PrivateShield · #BuildHybridAI 2026 · Firebase AI Logic Hybrid Inference
       </footer>
     </div>
   );
@@ -214,19 +272,19 @@ const btnPrimary = {
   background: 'linear-gradient(90deg, #3b82f6, #8b5cf6)',
   color: 'white',
   border: 'none',
-  padding: '12px 24px',
+  padding: '11px 22px',
   borderRadius: 10,
   fontWeight: 600,
   cursor: 'pointer',
-  fontSize: 15,
+  fontSize: 14,
 };
 
-const btnSecondary = {
+const smallBtn = {
   background: '#374151',
   color: '#e5e7eb',
   border: 'none',
-  padding: '12px 20px',
-  borderRadius: 10,
-  fontWeight: 500,
-  fontSize: 15,
+  padding: '8px 14px',
+  borderRadius: 8,
+  fontSize: 13,
+  cursor: 'pointer',
 };
